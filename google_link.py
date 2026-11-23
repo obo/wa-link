@@ -272,6 +272,10 @@ class GoogleLink:
                     obj = reply or root
                     if obj["author"].get("me") or obj.get("deleted") or not obj.get("content"):
                         continue
+                    if reply is None and thread_mine and key not in seen["ids"]:
+                        # backfill rule: a thread that already holds a reply of the agent was answered (earlier, possibly by hand): do not run it again
+                        seen["ids"].append(key)
+                        continue
                     mod = parse_time(obj.get("modifiedTime") or obj["createdTime"])
                     chash = hashlib.sha1(obj["content"].encode()).hexdigest()[:12]
                     prev = seen["handled"].get(key)
@@ -282,8 +286,8 @@ class GoogleLink:
                             continue
                         edited_after = True
                     t = parse_time(obj["createdTime"])
-                    if t < since - 600:
-                        continue
+                    # no age limit: comments never handled so far (not in seen["ids"]) are handled even if they are old
+                    # (the first poll after a start looks back GOOGLE_BACKFILL_DAYS, see wa_link.google_loop)
                     by_master = [a for ts, a in master_acts if abs(ts - t) <= TOLERANCE]
                     by_other = [x for x in other_times if abs(x - t) <= TOLERANCE]
                     if edited_after and not by_master and key in seen["auth"] and not by_other:

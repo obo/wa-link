@@ -700,7 +700,13 @@ LAST LINE of your final answer, always: `REPORT: external=<yes|no>; whatsapp=<ye
             return
         freq = max(30, self.args.google_api_poll_frequency)
         log.info("Google Docs link active: master %s = %s, polling every %d s", g.master, g.identity()["master_person"], freq)
-        last = time.time() - freq
+        # the first poll after a start continues where the last poll ended (state/google-last-poll), without an age limit, so that
+        # comments made while the bridge or its Google link was off are handled too (comments already seen: state/google-seen.json)
+        lastfile = STATE_DIR / "google-last-poll"
+        try:
+            last = float(lastfile.read_text().strip())
+        except (OSError, ValueError):
+            last = time.time() - freq
         next_summary = time.time() + 3600
         touched: dict[str, dict] = {}      # file id -> {name, n handled requests, external, whatsapp} since the last summary
         summary_since = time.time()
@@ -724,6 +730,10 @@ LAST LINE of your final answer, always: `REPORT: external=<yes|no>; whatsapp=<ye
                                 tt["other"].append(o)
                     log.info("Google request handled; Claude says: %s", answer.strip()[:300])
                 last = started
+                try:
+                    lastfile.write_text(str(started))
+                except OSError:
+                    pass
                 if time.time() >= next_summary:
                     self.google_summary(touched, summary_since)
                     touched.clear()

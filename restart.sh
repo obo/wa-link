@@ -7,6 +7,10 @@ sleep "${1:-0}"
 # cron (watcher.sh) runs with a minimal PATH; claude is usually installed in ~/.local/bin
 export PATH="$HOME/.local/bin:$PATH"
 set -a; . "$HERE/wa-link.env"; set +a
+# a restart must never drop the Google Docs link: use the personal variant (not versioned) when it exists
+if [ -x "$HERE/restart-with-personal-google-api.sh" ] && [ -z "$RESTART_DELEGATED" ]; then
+    export RESTART_DELEGATED=1; exec "$HERE/restart-with-personal-google-api.sh" 0
+fi
 pkill -f "^$HERE/venv/bin/python $HERE/wa_link.py"
 sleep 3
 cd "${WA_WORKDIR:-$HERE/workspace}" || exit 1
