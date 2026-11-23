@@ -1,0 +1,31 @@
+#!/bin/bash
+# SAMPLE. Copy to restart-with-personal-google-api.sh (not versioned, see .gitignore), put YOUR Google accounts and key file into it and use it
+# instead of restart.sh when the bridge should also serve Google Docs comments (README.md, "Google Docs link").
+#
+#   ./restart-with-personal-google-api.sh [DELAY_S]       (re)start the bridge in the background (like restart.sh)
+#   ./restart-with-personal-google-api.sh --enroll DOC    verify the master's Google ID once (DOC = URL or id of the enrolment document)
+#
+# Run it like restart.sh:  setsid nohup ./restart-with-personal-google-api.sh [DELAY_S] >/dev/null 2>&1 &
+GOOGLE_API_USERNAME="agent@your-project.iam.gserviceaccount.com"   # the agent's Google service-account e-mail
+GOOGLE_API_KEY="$HOME/secrets/agent-service-account-key.json"      # its JSON key file
+MASTER_GOOGLE_ACCOUNT="master@example.com"                         # the ONLY Google account whose comments are obeyed
+GOOGLE_POLL_SECONDS=180                                            # --google-api-poll-frequency
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+set -a; . "$HERE/wa-link.env"; set +a
+GOOGLE_ARGS="--google-api-username $GOOGLE_API_USERNAME --google-api-key $GOOGLE_API_KEY --master-google-account $MASTER_GOOGLE_ACCOUNT --google-api-poll-frequency $GOOGLE_POLL_SECONDS"
+
+if [ "$1" = "--enroll" ]; then
+    [ -n "$2" ] || { echo "usage: $0 --enroll DOC_URL_OR_ID" >&2; exit 1; }
+    cd "${WA_WORKDIR:-$HERE/workspace}" || exit 1
+    # shellcheck disable=SC2086
+    exec "$HERE/wa-link" $WA_ARGS $GOOGLE_ARGS --google-enroll "$2"
+fi
+
+sleep "${1:-0}"
+pkill -f "^$HERE/venv/bin/python $HERE/wa_link.py"
+sleep 3
+cd "${WA_WORKDIR:-$HERE/workspace}" || exit 1
+mkdir -p "$HERE/state"
+# shellcheck disable=SC2086  # WA_ARGS and GOOGLE_ARGS are lists of options
+PYTHONUNBUFFERED=1 nohup "$HERE/wa-link" $WA_ARGS $GOOGLE_ARGS >> "$HERE/state/wa-link.log" 2>&1 &

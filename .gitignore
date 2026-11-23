@@ -4,3 +4,6 @@ workspace/
 __pycache__/
 .history*
 wa-link.env
+restart-with-personal-google-api.sh
+*.bak-*
+*.before-*

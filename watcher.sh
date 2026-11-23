@@ -7,4 +7,6 @@ pgrep -f "^$HERE/venv/bin/python $HERE/wa_link.py" >/dev/null && exit 0
 [ -e "$HERE/state/logged-out" ] && exit 0
 mkdir -p "$HERE/state"
 echo "$(date '+%F %T') watcher: wa-link not running, restarting" >> "$HERE/state/watcher.log"
-exec setsid nohup "$HERE/restart.sh" >/dev/null 2>&1
+# use the personal variant with the Google Docs options when it exists (not versioned)
+R="$HERE/restart.sh"; [ -x "$HERE/restart-with-personal-google-api.sh" ] && R="$HERE/restart-with-personal-google-api.sh"
+exec setsid nohup "$R" >/dev/null 2>&1

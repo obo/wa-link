@@ -104,6 +104,58 @@ Answers are sent as a quote block (🤖 on the first line, then `> ` before ever
 filled with an invisible U+2800 so the quote bar continues); `--no-quote-style` gives the plain
 `🤖 text` view. This applies to all messages, including `/status` and `/reset` replies.
 
+## Google Docs link (optional): comments of the master account as requests
+
+With three extra options the bridge also takes requests from **comments in Google Docs** that are shared with the agent's Google
+service account. Nothing is polled unless all three are given *and* the master's Google ID has been verified (see below):
+
+| Option | Meaning |
+|---|---|
+| `--google-api-username EMAIL` | the agent's service-account e-mail (checked against the key file) |
+| `--google-api-key FILE` | the service account's JSON key |
+| `--master-google-account EMAIL` | the **only** Google account whose comments are obeyed |
+| `--google-api-poll-frequency S` | polling interval, default 180 s (minimum 30) |
+| `--google-group JID` | group whose Claude session serves the requests and that gets the summary (default: the first `--group`) |
+
+Do not put your accounts into the versioned `restart.sh`: copy `restart-with-personal-google-api.sh.sample` to
+`restart-with-personal-google-api.sh` (not versioned), fill in your accounts and use it instead of `restart.sh`; `watcher.sh` uses it
+automatically when it exists. Needed Google setup: a service account with the *Drive*, *Docs* and *Drive Activity* APIs enabled
+in its project; document owners share their documents with the service account's e-mail address.
+
+**Why authentication by ID.** The Drive API shows the author of a comment only by a display name, which anybody who may comment can set to
+anything, and gives no e-mail or ID. Anyone able to comment could otherwise talk to the agent (prompt injection). The *Drive Activity API*,
+however, names the acting user by a Google-asserted ID (`people/<number>`). The bridge learns the master's ID once and afterwards obeys a
+comment only if Drive Activity reports exactly that ID as the actor at the moment the comment was created.
+
+**One-time enrolment (verifying the master's ID).**
+
+1. The master creates a Google Doc **himself** (so that he is its only owner) and shares it **only** with the agent's service account,
+   with *edit* rights (the agent needs them to read the sharing list). No link sharing, no other people, no domain sharing.
+2. Run `./restart-with-personal-google-api.sh --enroll <URL or id of that doc>` (the bridge must be running, to deliver the WhatsApp message).
+   The agent refuses unless the sharing is exactly as described, posts a comment in the document that tags the master and sends a
+   one-time password to the WhatsApp group.
+3. The master writes the password as a **reply to that comment**. The agent resolves the comment, takes the ID of the replier from
+   Drive Activity (it must be unambiguous and equal to the user the comment was assigned to), and stores it in
+   `state/google-master.json` (mode 0600). The WhatsApp group is told.
+4. Restart the bridge. Only now does it poll. Without the file the log says "Google Docs link NOT active" and nothing is polled.
+   Changing `--master-google-account` or the agent account invalidates the stored ID: enrol again.
+
+**What is polled.** Every `--google-api-poll-frequency` seconds: one Drive call listing the files shared with the agent and, for each file, one
+Drive Activity query for comment actions since the last poll (a few seconds in total for a handful of files; this is why it is a timer and
+not done per WhatsApp message). A new comment or reply is passed to Claude only if (a) Drive Activity lists the master's ID as the actor at the
+time of the comment, with no other actor at that moment, and (b) it is addressed to the agent: it tags or is assigned to the agent, or it is a reply
+in a thread the agent took part in (unless it tags somebody else but not the agent). Anything else is ignored and logged.
+Requests run in their own Claude session (`google:<group>`) in the group's working directory. The prompt tells Claude to only *suggest* edits and
+to add comments or replies, never to edit directly and never to delete comments with replies from others.
+
+**Hourly summary.** If something was done, once an hour the group gets, per document that was handled, the number of suggestions and
+comments/replies made by the agent (counted from Drive Activity, not from Claude's own report) and the link to the document.
+
+Documents that are only *link-shared* (the agent can open them, but they are not in its "Shared with me" list) are NOT served: Drive Activity reports nothing for them to the agent, so the commenter cannot be verified, and the bridge correctly ignores them. Share such a document explicitly with the agent's e-mail address (the Share dialog), then it is polled.
+
+A **folder** shared with the agent covers everything inside it, including documents created later: one Drive Activity query per shared folder (`ancestorName`) instead of one per file. Limits: only files and folders that are *shared with* the agent are seen; Drive Activity
+reports a few seconds late; two actors acting in the same second make the comment unattributable, so it is skipped.
+
 ## Security: read this
 
 Everyone in an allowed group can make Claude Code work **on this machine**, using your
@@ -139,6 +191,9 @@ Most options can also be set through environment variables: `WA_GROUPS` (space-s
 | `wa_link.py` | the bridge |
 | `wa-link` | launcher that uses `./venv` |
 | `restart.sh` | background (re)start with the settings from `wa-link.env` |
+| `restart-with-personal-google-api.sh(.sample)` | same plus the Google Docs link options; the personal copy is not versioned |
+| `google_link.py` | Google Docs link: enrolment, Drive Activity polling, summary |
+| `state/google-master.json` | the verified Google ID of the master (**secret-ish**, mode 0600) |
 | `watcher.sh` | cron watchdog: restarts the bridge if it is not running |
 | `wa-link.env.example` | template for the local, unversioned `wa-link.env` |
 | `state/whatsapp.sqlite3` | WhatsApp login and encryption keys (**secret**) |
