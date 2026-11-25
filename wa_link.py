@@ -713,7 +713,7 @@ LAST LINE of your final answer, always: `REPORT: external=<yes|no>; whatsapp=<ye
         while True:
             try:
                 started = time.time()
-                for req in g.poll(last - 60):
+                for req in g.poll(min(last - 60, time.time() - 6 * 3600)):    # Drive Activity entries can arrive hours late: look back 6 h (comments already seen are skipped)
                     log.info("Google request in '%s' (%s): %s", req["file_name"], req["comment_id"], req["content"][:200])
                     prompt = self.GOOGLE_PROMPT.format(
                         master=g.master, id=g.identity()["master_person"], name=req["file_name"], url=req["url"], cid=req["comment_id"],
