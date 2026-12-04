@@ -7,3 +7,4 @@ wa-link.env
 restart-with-personal-google-api.sh
 *.bak-*
 *.before-*
+venv-langid/

@@ -12,6 +12,7 @@ Run `./wa-link --help` for options and see README.md for setup.
 from __future__ import annotations
 
 import argparse
+import shlex
 import faulthandler
 import hashlib
 import json
@@ -206,6 +207,13 @@ class Bridge:
             self.group_workdir[jid] = os.path.expanduser(wd) if wd else args.workdir
         self.allowed_groups = set(self.group_workdir)
         self.allowed_senders = {s.lstrip("+") for s in args.allow_sender}
+        self.demo_cmd = shlex.split(args.linebased_public_demo_cmd) if args.linebased_public_demo_cmd else None
+        self.demo_group = args.linebased_public_demo_group
+        self.demo_jid = None            # resolved from the group name (the group may be created after the start)
+        self.demo_queue: queue.Queue = queue.Queue(maxsize=20)
+        self._demo_thread = None
+        if bool(self.demo_cmd) != bool(self.demo_group):
+            sys.exit("--linebased-public-demo-cmd and --linebased-public-demo-group must be given together")
         self.me_users: set[str] = set()
         self.group_names: dict[str, str] = {}
         self.sent_ids: set[str] = set()
@@ -296,12 +304,190 @@ class Bridge:
         if not self.allowed_groups:
             log.warning("No --group given: nothing will be answered. Use --list-groups to find JIDs.")
 
+    # ---- public line-based demo group (messages of anyone -> one stateless script call each; no Claude)
+    def is_demo_group(self, chat: str) -> bool:
+        if not self.demo_group:
+            return False
+        if self.demo_group.endswith("@g.us"):
+            return chat == self.demo_group
+        if self.demo_jid == chat:
+            return True
+        name = self.group_names.get(chat)
+        if name is None:                         # group unknown yet (joined after the start): refresh the list once per unknown chat
+            try:
+                for g in self.client.get_joined_groups():
+                    self.group_names[Jid2String(g.JID)] = g.GroupName.Name
+            except Exception as e:  # noqa: BLE001
+                log.warning("demo: cannot refresh group list: %s", e)
+            name = self.group_names.get(chat)
+        if name is not None and name == self.demo_group:
+            self.demo_jid = chat
+            log.info("demo: group '%s' is %s", name, chat)
+            return True
+        return False
+
+    def demo_message(self, chat: str, ev):
+        info = ev.Info; src = info.MessageSource
+        if info.ID in self.sent_ids or src.IsFromMe:
+            return
+        sender_ids = {u for u in (jid_user(src.Sender), jid_user(src.SenderAlt)) if u}
+        if sender_ids & self.me_users:
+            return
+        if ev.Message.HasField("reactionMessage"):       # 👍 etc. on a message of the group (an empty emoji = the reaction was removed)
+            rm = ev.Message.reactionMessage
+            self.demo_log({"kind": "reaction", "target_id": rm.key.ID, "emoji": rm.text, "sender": info.Pushname or "", "sender_id": sorted(sender_ids)[0] if sender_ids else ""})
+            return
+        if ev.Message.HasField("pollUpdateMessage"):
+            if self.args.linebased_public_demo_format == "json":
+                self.demo_poll_vote(chat, ev, sender_ids)
+            return
+        text, _ctx = extract_text(ev.Message)
+        if not text or text.startswith(BOT_MARK):
+            return
+        ts = info.Timestamp / 1000 if info.Timestamp > 1e12 else info.Timestamp
+        if ts and ts < time.time() - self.args.max_age:
+            return
+        line = " ".join(text.replace("\x00", " ").split())[:2000]       # ONE line, bounded
+        if not line:
+            return
+        if self.args.linebased_public_demo_format == "json":
+            payload = {"type": "message", "chat": chat, "sender": info.Pushname or "", "sender_id": sorted(sender_ids)[0] if sender_ids else "",
+                       "text": text.replace("\x00", " ")[:4000], "line": line, "message_id": info.ID}
+        else:
+            payload = line
+        self.demo_enqueue(chat, ev, payload)
+
+    def demo_enqueue(self, chat: str, ev, payload):
+        info = ev.Info
+        sid = sorted({u for u in (jid_user(info.MessageSource.Sender), jid_user(info.MessageSource.SenderAlt)) if u})
+        self.demo_log({"kind": "prompt" if not isinstance(payload, dict) or payload.get("type") == "message" else payload.get("type"), "msg_id": info.ID,
+                       "sender": info.Pushname or "", "sender_id": sid[0] if sid else "",
+                       "text": payload if not isinstance(payload, dict) else (payload.get("text") or payload.get("question") or ""),
+                       **({"selected": payload.get("selected")} if isinstance(payload, dict) and payload.get("type") == "poll_vote" else {})})
+        try:
+            self.demo_queue.put_nowait((chat, ev, payload))
+        except queue.Full:
+            log.warning("demo: queue full, event dropped")
+            return
+        if not getattr(self, "_demo_thread", None):
+            self._demo_thread = threading.Thread(target=self.demo_worker, daemon=True); self._demo_thread.start()
+
+    def demo_poll_vote(self, chat: str, ev, sender_ids):
+        """a vote in a poll that the demo command sent (state/polls/<id>.json): pass it to the command as an event"""
+        poll_id = ev.Message.pollUpdateMessage.pollCreationMessageKey.ID
+        f = POLLS / f"{poll_id}.json"
+        if not f.exists():
+            return
+        try:
+            vote = self.decrypt_poll_vote(ev)
+        except Exception as e:  # noqa: BLE001
+            log.error("demo: cannot decrypt vote in poll %s: %s", poll_id, e)
+            return
+        poll = json.loads(f.read_text())
+        by_hash = {hashlib.sha256(o.encode()).digest(): o for o in poll["options"]}
+        chosen = [by_hash.get(bytes(h), "?" + bytes(h).hex()[:8]) for h in vote.selectedOptions]
+        voter = sorted(sender_ids)[0] if sender_ids else ""
+        poll.setdefault("votes", {})[voter] = chosen
+        f.write_text(json.dumps(poll, ensure_ascii=False, indent=1))
+        log.info("demo: %s voted in poll '%s': %s", ev.Info.Pushname, poll["name"][:60], chosen)
+        self.demo_enqueue(chat, ev, {"type": "poll_vote", "chat": chat, "sender": ev.Info.Pushname or "", "sender_id": voter, "poll_id": poll_id,
+                                     "question": poll["name"], "options": poll["options"], "selected": chosen})
+
+    def demo_send_poll(self, to: str, name: str, options: list, multiple: bool = False):
+        jid = build_jid(*to.split("@"))
+        msg = self.client.build_poll_vote_creation(name, options, VoteType.MULTIPLE if multiple else VoteType.SINGLE)
+        resp = self.client.send_message(jid, msg)
+        self.sent_ids.add(resp.ID)
+        self._demo_note(resp.ID, "[poll] " + name)
+        POLLS.mkdir(exist_ok=True)
+        (POLLS / f"{resp.ID}.json").write_text(json.dumps({"id": resp.ID, "chat": to, "name": name, "options": options, "votes": {}}, ensure_ascii=False, indent=1))
+        log.info("demo: sent poll '%s' (%d options)", name[:60], len(options))
+
+    def demo_actions(self, chat: str, ev, payload, out: str):
+        """json format: execute the actions that the command printed (one JSON object per line)"""
+        is_message = isinstance(payload, dict) and payload.get("type") == "message"
+        for ln in out.splitlines():
+            if not ln.strip():
+                continue
+            try:
+                act = json.loads(ln)
+                if not isinstance(act, dict):
+                    raise ValueError("not an object")
+            except ValueError:
+                act = {"type": "text", "text": ln}
+            kind = act.get("type", "text")
+            try:
+                if kind == "text":
+                    for chunk in split_chunks(str(act.get("text", ""))):
+                        if is_message and act.get("reply", True):
+                            self.reply(ev, self.bot_text(chunk))
+                        else:
+                            self.reply_text(ev.Info.MessageSource.Chat, chunk)
+                elif kind == "poll":
+                    opts = [str(o) for o in act.get("options", [])]
+                    if not 2 <= len(opts) <= 12 or not act.get("question"):
+                        log.warning("demo: bad poll action ignored: %s", ln[:200])
+                        continue
+                    self.demo_send_poll(chat, str(act["question"])[:250], opts, bool(act.get("multiple")))
+                else:
+                    log.warning("demo: unknown action type %r ignored", kind)
+            except Exception as e:  # noqa: BLE001
+                log.error("demo: cannot execute action %s: %s", kind, e)
+
+    def demo_worker(self):
+        while True:
+            chat, ev, payload = self.demo_queue.get()
+            as_json = isinstance(payload, dict)
+            stdin = (json.dumps(payload, ensure_ascii=False) if as_json else payload) + "\n"
+            sender = ev.Info.Pushname or "?"
+            log.info("demo: %s: %s", sender, (payload.get("text") or payload.get("question") if as_json else payload)[:200])
+            try:
+                proc = subprocess.Popen(self.demo_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                        cwd="/", start_new_session=True)
+                try:
+                    so, se = proc.communicate(stdin, timeout=300)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL); proc.communicate()
+                    raise
+                finally:
+                    try: os.killpg(proc.pid, signal.SIGKILL)      # nothing of the script may survive the message
+                    except ProcessLookupError: pass
+                out, err = so.strip(), se.strip()
+                if proc.returncode != 0:
+                    msg = f"ERROR (exit {proc.returncode}): {(err or out or 'no output')[:800]}"
+                    out = ""
+                elif not out and not as_json:
+                    msg = f"ERROR: empty answer{(': ' + err[:500]) if err else ''}"
+                else:
+                    msg = out
+            except subprocess.TimeoutExpired:
+                msg, out = "ERROR: the script did not answer within 300 s (it was stopped)", ""
+            except Exception as e:  # noqa: BLE001
+                msg, out = f"ERROR: cannot run the script: {e}", ""
+            self._demo_collect = {"ids": [], "texts": []}
+            try:
+                if as_json and out:
+                    self.demo_actions(chat, ev, payload, out)
+                elif msg:
+                    if as_json and payload.get("type") != "message":
+                        self.reply_text(ev.Info.MessageSource.Chat, msg[:3500])
+                    else:
+                        for chunk in split_chunks(msg):
+                            self.reply(ev, self.bot_text(chunk))
+            except Exception as e:  # noqa: BLE001
+                log.error("demo: cannot send the answer: %s", e)
+            c, self._demo_collect = self._demo_collect, None
+            self.demo_log({"kind": "answer", "reply_to": ev.Info.ID, "ids": c["ids"], "texts": c["texts"], "ok": not msg.startswith("ERROR")})
+
     # ---- incoming messages
     def on_message(self, _c, ev):
         info = ev.Info
         src = info.MessageSource
         chat = Jid2String(src.Chat)
         if not src.IsGroup or info.ID in self.sent_ids:
+            return
+        if self.demo_cmd and self.is_demo_group(chat):
+            self.demo_message(chat, ev)          # public group: never reaches Claude
             return
         if chat not in self.allowed_groups:
             log.debug("Ignoring message in non-allowed group %s (%s)", chat, self.group_names.get(chat, "?"))
@@ -466,7 +652,9 @@ class Bridge:
             self.reply_text(chat_jid, f"Could not delete that message: {e}")
 
     def reply_text(self, chat_jid, text: str):
-        self.sent_ids.add(self.client.send_message(chat_jid, self.bot_text(text)).ID)
+        resp = self.client.send_message(chat_jid, self.bot_text(text))
+        self.sent_ids.add(resp.ID)
+        self._demo_note(resp.ID, text)
 
     def is_addressed(self, text: str, ctx) -> tuple[bool, str]:
         """Decide whether the message is meant for Claude; return cleaned text."""
@@ -624,9 +812,22 @@ class Bridge:
     def bot_text(self, text: str) -> str:
         return f"{BOT_MARK} {text}" if self.args.no_quote_style else quote_style(text)
 
+    def demo_log(self, rec: dict):
+        """state/demo-log.jsonl: prompts, answers and reactions of the demo group (one JSON object per line; see demo-log-summary.py)"""
+        rec = {"ts": time.strftime("%F %T"), **rec}
+        with self.lock:
+            with open(STATE_DIR / "demo-log.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def _demo_note(self, resp_id, text):
+        c = getattr(self, "_demo_collect", None)
+        if c is not None and threading.current_thread() is getattr(self, "_demo_thread", None):
+            c["ids"].append(resp_id); c["texts"].append(text)
+
     def reply(self, ev, text: str):
         resp = self.client.reply_message(text, ev)
         self.sent_ids.add(resp.ID)
+        self._demo_note(resp.ID, text)
 
     def outbox_loop(self):
         """Post messages queued by `wa-link --send`/`--send-file`/`--send-poll` (JSON files {"to": jid, "text": ..., "file": ...})."""
@@ -635,7 +836,7 @@ class Bridge:
                 try:
                     item = json.loads(f.read_text())
                     to, text, file = item["to"], item.get("text", ""), item.get("file")
-                    if to not in self.allowed_groups:
+                    if to not in self.allowed_groups and not (self.demo_cmd and self.is_demo_group(to)):      # the public demo group may receive `--send`/`--send-file` too (by the operator's command only)
                         log.warning("Outbox: %s is not an allowed --group, dropping %s", to, f.name)
                     elif item.get("poll"):
                         name, options = item["poll"]["name"], item["poll"]["options"]
@@ -846,6 +1047,20 @@ def main():
                     "by the master and shared only with the agent; posts a comment and sends a one-time password to --google-group, waits "
                     "for the master's reply and stores the ID, then exits (the bridge must be running to deliver the WhatsApp message)")
     ap.add_argument("--google-enroll-timeout", type=int, default=3600, help="seconds to wait for the password reply")
+    ap.add_argument("--linebased-public-demo-cmd", default=env("WA_DEMO_CMD"), metavar="SCRIPT",
+                    help="with --linebased-public-demo-group: command (path, optional arguments, no shell) that answers every message of that group. "
+                         "The message text is passed as ONE LINE on its stdin (never as an argument, never to Claude); stdout is posted back to the group; "
+                         "the process is ended after each message (no context between messages); on failure its error is posted to the group [env WA_DEMO_CMD]")
+    ap.add_argument("--linebased-public-demo-format", choices=("text", "json"), default=env("WA_DEMO_FORMAT", "text"),
+                    help="protocol with --linebased-public-demo-cmd [env WA_DEMO_FORMAT]. text (default): the message as one line on stdin, stdout is posted back. "
+                         "json: stdin = ONE JSON line, an event: {\"type\": \"message\", \"text\", \"line\", \"sender\", \"sender_id\", \"chat\"} or, for a vote in a poll "
+                         "that the command sent, {\"type\": \"poll_vote\", \"question\", \"options\", \"selected\", \"sender\", \"sender_id\", \"poll_id\", \"chat\"}; "
+                         "stdout = any number of JSON lines, actions: {\"type\": \"text\", \"text\": ..., \"reply\": true} (reply: quote the message; default true for messages) or "
+                         "{\"type\": \"poll\", \"question\": ..., \"options\": [...2-12...], \"multiple\": false}; a stdout line that is not JSON is posted as text. "
+                         "The command is still started once per event (state belongs in the command's own files)")
+    ap.add_argument("--linebased-public-demo-group", default=env("WA_DEMO_GROUP"), metavar="JID_OR_NAME",
+                    help="group (JID ...@g.us or exact group name) whose messages from ANYONE (except this account) go to --linebased-public-demo-cmd. "
+                         "Public group: it is never served by Claude, --allow-sender does not apply, nothing else is exposed [env WA_DEMO_GROUP]")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
